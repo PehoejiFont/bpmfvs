@@ -14,6 +14,17 @@ end
 sources = JSON.parse(File.read(CONFIG_FILE))
 any_updates = false
 
+# POJ guard: srcfonts carry PehoejiFont POJ repairs (U+0358 dot, precomposed letters, ring). Never replace a
+# local font with an upstream file that would drop codepoints the local file covers; warn instead so the
+# POJ pass can be re-run on the new upstream release.
+def cmap_codepoints(path)
+  out = IO.popen(["python3", "-c", "import sys; from fontTools.ttLib import TTFont; " \
+                  "print(' '.join(str(c) for c in sorted(TTFont(sys.argv[1], fontNumber=0, lazy=True).getBestCmap())))",
+                  path], &:read)
+  raise "fontTools could not read #{path}" unless $?.success?
+  out.split.map(&:to_i)
+end
+
 # Helper to detect Repo URLs and find the actual download link
 def resolve_download_url(source_url)
   # Regex: Matches "https://github.com/User/Repo" (root only, no /blob/, /raw/, etc.)
@@ -84,7 +95,21 @@ sources.each do |local_path, url|
       puts "   - Local SHA:  #{local_hash || 'Not found'}"
       puts "   - Remote SHA: #{remote_hash}"
       
-      File.open(local_path, 'wb') { |f| f.write(remote_data) }
+      if local_hash
+        tmp = "#{local_path}.upstream.tmp"
+        File.open(tmp, 'wb') { |f| f.write(remote_data) }
+        lost = cmap_codepoints(local_path) - cmap_codepoints(tmp)
+        unless lost.empty?
+          File.delete(tmp)
+          sample = lost.first(12).map { |c| format('U+%04X', c) }.join(' ')
+          puts "   !! KEEPING local file: upstream lacks #{lost.size} codepoints the local POJ build has (#{sample})"
+          puts "::warning file=#{local_path}::Upstream #{File.basename(local_path)} changed but lacks #{lost.size} POJ codepoints (#{sample}). Re-run the POJ pass on the new upstream file."
+          next
+        end
+        File.rename(tmp, local_path)
+      else
+        File.open(local_path, 'wb') { |f| f.write(remote_data) }
+      end
       any_updates = true
     else
       puts "Up to date."
